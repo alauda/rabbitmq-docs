@@ -66,11 +66,11 @@
       "updated_at": "2026-05-16T09:49:19Z"
     },
     "docs/en/functions/10-create-instance.mdx": {
-      "sha256": "553b6ad7bfe1d8dfccbb6b9a59bd42786947cc2893f648e169356acea6ebabec",
-      "size": 8533,
+      "sha256": "8c5092503ae6c31c7042781669bd51c05bcb250705b459f5208b865dffdf1db3",
+      "size": 8708,
       "description": "Step-by-step walkthrough for provisioning a `RabbitmqCluster` instance via CLI or Web Console. The CLI example posts a full `apiVersion: rabbitmq.com/v1beta1` manifest with podAntiAffinity, persistence (storage + storageClassName), a long `rabbitmq.additionalConfig` block (channel_max, heartbeat, vm_memory_high_watermark.relative, raft.wal_max_size_bytes, etc.), 3 replicas, CPU/memory requests/limits, ClusterIP service, autoUpgrade false, and version 3.12. Documents phase values (`Creating`, `Updating`, `Active`, `Failed`, `Unknown`, `Paused`), the `<instance>-default-user` secret, and Web Console parameter tables for Parameter Template, Storage Class, host port, Node Labels and Pod Tolerations (Equal/Exists, NoExecute).",
       "generation_method": "ai_agent_reading",
-      "updated_at": "2026-11-26T18:19:27Z"
+      "updated_at": "2026-12-25T03:50:51Z"
     },
     "docs/en/functions/15-delete-instance.mdx": {
       "sha256": "d4d4ad670765313d9698e2496ae0196a70e371d9aa9904d31dd846db6329c183",
@@ -94,11 +94,11 @@
       "updated_at": "2026-05-16T09:49:19Z"
     },
     "docs/en/functions/40-accessmethod.mdx": {
-      "sha256": "15b52a2ff7f9296006f521454bcf3d5da9cdb4646fa874eca8f58088bc42e728",
-      "size": 1610,
+      "sha256": "59eb7b6d09ee4019e8412cd6604170a465a9e29d86114ae8d454d565c5790e5c",
+      "size": 1777,
       "description": "Explains the two RabbitMQ connection address families exposed by the platform: in-cluster access via the internal DNS name or routing IP for Kubernetes-internal clients, and out-of-cluster access via NodePort or LoadBalancer for clients in other clusters. Points to the Client Access how-to for publishing/consuming examples and to the management portal guide for using the RabbitMQ web UI.",
       "generation_method": "ai_agent_reading",
-      "updated_at": "2026-05-16T09:49:19Z"
+      "updated_at": "2026-12-25T03:50:51Z"
     },
     "docs/en/functions/50-update.mdx": {
       "sha256": "fe2fa583f894a0a130ca52a5f6561cafc87d392025a6f3bba80613fc3efbdcc5",
@@ -157,11 +157,11 @@
       "updated_at": "2026-11-26T18:19:27Z"
     },
     "docs/en/how_to/15-secure-client-connections-with-tls.mdx": {
-      "sha256": "062409392879deb445c1359f7c77d25ca7b0cd29a8226405b51f9ecd79fed3b3",
-      "size": 5922,
-      "description": "Step-by-step procedure for enabling TLS on RabbitMQ listeners by creating a `kubectl create secret tls` server-cert secret (and optional private CA secret), then setting `spec.tls.secretName`, `spec.tls.caSecretName`, and `spec.tls.disableNonTLSListeners` on the RabbitmqCluster. Includes verification with `rabbitmq-diagnostics listeners`, `amqps://` URI construction with URL-encoded vhost, `rabbitmqadmin --ssl` examples, plus a troubleshooting table for SAN mismatches, unknown-CA errors, and broken management tooling after non-TLS listeners are disabled.",
+      "sha256": "008b8bae9c22b92562ab73f193416996a5bd81760c29d21b3a5dc9795a9e8ac8",
+      "size": 19526,
+      "description": "End-to-end procedure for enabling client-facing TLS on new or existing RabbitmqCluster instances and closing plaintext ports. Covers protocol/plugin TLS port mappings (`5671`, `15671`, `15691`), creating TLS secrets via OpenSSL or `cert-manager` (including v4.3.0-v4.3.1 pre-creation vs v4.3.3+ auto-provisioning), separating server-side TLS (`spec.tls.secretName`) from mutual TLS (`caSecretName`), TLS 1.2/1.3 hardening, disabling plaintext listeners (`disableNonTLSListeners: true`) with `rabbitmq-exporter` and `ServiceMonitor` caveats, certificate rotation, `openssl s_client` / `curl` / `rabbitmqadmin` verification, and troubleshooting.",
       "generation_method": "ai_agent_reading",
-      "updated_at": "2026-05-16T09:49:19Z"
+      "updated_at": "2026-12-25T03:50:51Z"
     },
     "docs/en/how_to/20-manage-users-vhosts-and-permissions.mdx": {
       "sha256": "7e4674925a2caf24c5b7261a350a77ad6a07a7494861b8618a5761f3be2a753a",
