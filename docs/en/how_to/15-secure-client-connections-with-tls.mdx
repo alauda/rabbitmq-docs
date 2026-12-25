@@ -4,65 +4,224 @@ weight: 15
 
 # Secure Client Connections with TLS
 
-Use TLS when producers, consumers, automation, or administrators connect to RabbitMQ over an untrusted network, through an external `NodePort` or `LoadBalancer`, or across clusters. TLS protects AMQP traffic and the management HTTP API from clear-text transmission.
+Use TLS when producers, consumers, automation, or administrators connect to RabbitMQ over an untrusted network, through an external `NodePort` or `LoadBalancer`, across clusters, or when security and vulnerability scans require disabling plaintext protocol ports. TLS encrypts AMQP traffic, the management HTTP API, and built-in Prometheus metrics endpoints.
 
-This guide covers RabbitMQ listener TLS for client access. It does not replace user, virtual host, or permission controls. Configure both TLS and least-privilege RabbitMQ users for production workloads.
+This guide covers configuring client-facing TLS on new or existing `RabbitmqCluster` instances, disabling non-TLS listeners, and verifying TLS endpoints. It does not replace user, virtual host, or permission controls, and it does not configure Erlang inter-node distribution (`25672`/`4369`). Configure both TLS and least-privilege RabbitMQ users for production workloads.
+
+## TLS and Plaintext Listener Ports
+
+When `spec.tls.secretName` is configured, the operator enables TLS listeners on the broker Pods and exposes the corresponding TLS ports on the cluster Kubernetes `Service`. Setting `spec.tls.disableNonTLSListeners: true` disables the plaintext listeners and removes their ports from the Service (the Pod readiness probe automatically switches from `amqp` on `5672` to `amqps` on `5671`).
+
+| Protocol / Plugin | Plaintext Port (disabled when `disableNonTLSListeners: true`) | TLS Port (enabled when TLS is configured) |
+| --- | --- | --- |
+| AMQP (default) | `5672` | `5671` (`amqps`) |
+| Management UI / HTTP API (default) | `15672` (`http`) | `15671` (`https`) |
+| Built-in Prometheus metrics (`rabbitmq_prometheus`) | `15692` (`http`) | `15691` (`https`) |
+| MQTT (`rabbitmq_mqtt`, optional) | `1883` | `8883` |
+| Web MQTT (`rabbitmq_web_mqtt`, optional) | `15675` | `15676` |
+| STOMP (`rabbitmq_stomp`, optional) | `61613` | `61614` |
+| Web STOMP (`rabbitmq_web_stomp`, optional) | `15674` | `15673` |
+| Web AMQP (`rabbitmq_web_amqp`, optional) | `15678` | `15677` |
+| Stream (`rabbitmq_stream`, optional) | `5552` | `5551` |
+
+<Directive type="info" title="Prometheus Service Port Behavior">
+  As soon as `spec.tls.secretName` is set — even when `disableNonTLSListeners` is `false` — the cluster `Service` replaces port `prometheus` (`15692`) with `prometheus-tls` (`15691`) to avoid duplicate scraping. Update Prometheus `ServiceMonitor` targets to scrape `prometheus-tls` over HTTPS when TLS is enabled.
+</Directive>
 
 ## Prerequisites
 
 Before you enable TLS, make sure that the following conditions are met:
 
-1. You have a `RabbitmqCluster` instance.
-2. You have a server certificate and private key for the RabbitMQ access names that clients use.
-3. The certificate Subject Alternative Name includes the in-cluster service DNS names and any external DNS names or IP addresses used by clients.
-4. If clients must verify a private CA, you have the CA certificate.
-5. Applications are prepared to use `amqps://` and the TLS management endpoint after non-TLS listeners are disabled.
+1. You have a `RabbitmqCluster` instance (or are ready to create one) and `kubectl` access to its namespace.
+2. You have decided all DNS names and IP addresses that clients will use to reach RabbitMQ:
+   - In-cluster Service DNS names: `<instance-name>.<namespace>.svc` and `<instance-name>.<namespace>.svc.cluster.local`
+   - Any external DNS names or IP addresses (for `NodePort`, `LoadBalancer`, or cross-cluster access)
+3. Applications and operational tools are prepared to switch to `amqps://` (`5671`) and HTTPS management (`15671`) before you disable non-TLS listeners.
 
-<Directive type="warning" title="Plan Listener Changes">
-  Setting `spec.tls.disableNonTLSListeners` to `true` disables non-TLS listeners for RabbitMQ, the management plugin, and supported protocol plugins. Enable this only after all clients and operational tools can use TLS endpoints.
+<Directive type="warning" title="Plan Impact Before Disabling Non-TLS Listeners">
+  Setting `spec.tls.disableNonTLSListeners: true` disables plaintext listeners (`5672`, `15672`, `15692`, and optional protocol TCP ports) and triggers a rolling restart of the RabbitMQ `StatefulSet`. Note two operational dependencies before disabling `15672`:
+
+  - **Standalone exporter (`spec.exporter.enabled: true`)**: The `rabbitmq-exporter` Deployment connects to `http://<instance-name>.<namespace>.svc:15672`. If you disable non-TLS listeners, `rabbitmq-exporter` can no longer scrape port `15672`; use RabbitMQ's built-in Prometheus HTTPS endpoint on port `15691` instead, or keep non-TLS listeners enabled during transition.
+  - **Default user password rotation via Secret annotation**: The `change-password` Secret annotation calls the management HTTP endpoint on port `15672`. When `15672` is disabled, rotate passwords through `rabbitmqctl change_password` or the HTTPS management API (`15671`) (note that changing passwords directly inside RabbitMQ does not update the `<instance-name>-default-user` Secret).
 </Directive>
 
 ## Procedure
 
-### 1. Create TLS secrets
+### 1. Prepare TLS secrets
 
-Create a TLS secret in the same namespace as the `RabbitmqCluster`:
+The `RabbitmqCluster` expects a Kubernetes TLS Secret in the **same namespace** containing `tls.crt` and `tls.key`. If you also enable mutual TLS (mTLS), a Secret containing `ca.crt` is required (this can be the same Secret or a separate Secret).
 
-```bash
-kubectl -n <namespace> create secret tls rabbitmq-server-tls \
-  --cert=path/to/tls.crt \
-  --key=path/to/tls.key
-```
+Choose one of the following methods to create the TLS Secret:
 
-If clients use a private CA, create a CA secret:
+<Tabs>
+  <Tab label="OpenSSL (Manual Secret)">
+    If you already have an enterprise CA-signed server certificate (`tls.crt`) and private key (`tls.key`), skip directly to creating the Kubernetes Secret. Otherwise, you can generate a private CA and a SAN-enabled server certificate with `openssl`:
 
-```bash
-kubectl -n <namespace> create secret generic rabbitmq-ca \
-  --from-file=ca.crt=path/to/ca.crt
-```
+    ```bash
+    # 1. Generate a private CA certificate
+    openssl genrsa -out ca.key 4096
+    openssl req -x509 -new -nodes -key ca.key -sha256 -days 3650 \
+      -subj "/CN=rabbitmq-ca" -out ca.crt
 
-### 2. Configure the RabbitmqCluster
+    # 2. Prepare a SAN extension file matching all client access names
+    cat <<'EOF' > server-ext.cnf
+    basicConstraints = CA:FALSE
+    keyUsage = digitalSignature, keyEncipherment
+    extendedKeyUsage = serverAuth
+    subjectAltName = @alt_names
 
-Update the `RabbitmqCluster` to reference the TLS secret. Include `caSecretName` when the broker must trust a private CA for mutual TLS or for relevant protocol plugins such as `web_stomp` and `web_mqtt`. External AMQP or management clients still need the CA certificate in their own trust store.
+    [alt_names]
+    DNS.1 = <instance-name>.<namespace>.svc
+    DNS.2 = <instance-name>.<namespace>.svc.cluster.local
+    DNS.3 = *.<instance-name>-nodes.<namespace>.svc.cluster.local
+    # Add external DNS names or IPs if clients connect from outside the cluster:
+    # DNS.4 = rabbitmq.example.com
+    # IP.1 = 192.0.2.10
+    EOF
 
-```yaml
-apiVersion: rabbitmq.com/v1beta1
-kind: RabbitmqCluster
-metadata:
-  name: <instance-name>
-  namespace: <namespace>
-spec:
-  tls:
-    secretName: rabbitmq-server-tls
-    caSecretName: rabbitmq-ca
-    disableNonTLSListeners: true
-```
+    # 3. Generate server private key, CSR, and signed certificate
+    openssl genrsa -out tls.key 2048
+    openssl req -new -key tls.key \
+      -subj "/CN=<instance-name>.<namespace>.svc.cluster.local" -out tls.csr
+    openssl x509 -req -in tls.csr -CA ca.crt -CAkey ca.key -CAcreateserial \
+      -out tls.crt -days 825 -sha256 -extfile server-ext.cnf
+    ```
 
-If you are migrating existing clients, keep `disableNonTLSListeners` unset or set it to `false` during the migration window. After all clients use TLS, update the field to `true`.
+    Create the TLS Secret in the same namespace as the `RabbitmqCluster`:
+
+    ```bash
+    kubectl -n <namespace> create secret tls rabbitmq-server-tls \
+      --cert=tls.crt \
+      --key=tls.key
+    ```
+
+    If you plan to enable **mutual TLS (mTLS)** in Step 2, also create the CA Secret:
+
+    ```bash
+    kubectl -n <namespace> create secret generic rabbitmq-ca \
+      --from-file=ca.crt=ca.crt
+    ```
+
+    Keep `ca.crt` to distribute to AMQP and management clients so they can verify the server certificate.
+  </Tab>
+
+  <Tab label="cert-manager">
+    If `cert-manager` is installed in the cluster, create a `Certificate` resource in the same namespace to populate `rabbitmq-server-tls` (containing `tls.crt`, `tls.key`, and `ca.crt`):
+
+    ```yaml
+    apiVersion: cert-manager.io/v1
+    kind: Certificate
+    metadata:
+      name: rabbitmq-server-tls
+      namespace: <namespace>
+    spec:
+      secretName: rabbitmq-server-tls
+      duration: 8760h
+      renewBefore: 720h
+      dnsNames:
+        - <instance-name>.<namespace>.svc
+        - <instance-name>.<namespace>.svc.cluster.local
+        - "*.<instance-name>-nodes.<namespace>.svc.cluster.local"
+      # Add external IP addresses if needed:
+      # ipAddresses:
+      #   - 192.0.2.10
+      issuerRef:
+        name: cpaas-ca # or your cluster's ClusterIssuer / Issuer
+        kind: ClusterIssuer
+    ```
+
+    Wait until the certificate is `Ready` and the Secret exists:
+
+    ```bash
+    kubectl -n <namespace> get certificate rabbitmq-server-tls
+    kubectl -n <namespace> get secret rabbitmq-server-tls
+    ```
+  </Tab>
+</Tabs>
+
+<Directive type="info" title="Pre-Creating Secrets Across v4.3.x Versions">
+  - **Prior to v4.3.3 (for example, v4.3.0–v4.3.1)**: The TLS Secret referenced by `spec.tls.secretName` **must already exist** in the namespace before applying the TLS configuration. Otherwise reconciliation stops with a `TLSError` event (`Failed to get TLS secret`).
+  - **On v4.3.3 and later**: If `spec.tls.secretName` does not exist yet and `cert-manager` with `ClusterIssuer/cpaas-ca` is available, the operator automatically requests a `Certificate` for `<instance-name>.<namespace>.svc.cluster.local`. Pre-creating the Secret as shown above works consistently across all v4.3.x versions and is recommended whenever you need custom SANs (such as external `NodePort` or `LoadBalancer` addresses) or a custom CA.
+</Directive>
+
+### 2. Configure TLS on the RabbitmqCluster
+
+Choose **Server-Side TLS** (standard encryption where clients verify the broker certificate) or **Mutual TLS (mTLS)** (where the broker also verifies client certificates).
+
+<Directive type="warning" title="Mutual TLS Behavior of caSecretName">
+  Configuring `spec.tls.caSecretName` instructs the operator to set `ssl_options.verify = verify_peer` and `ssl_options.cacertfile` on RabbitMQ. For standard server-side TLS where clients authenticate with username and password (no client certificates), **omit `caSecretName`** and configure only `secretName`.
+</Directive>
+
+<Tabs>
+  <Tab label="Server-Side TLS (Recommended Default)">
+    Set `spec.tls.secretName` (and optionally `spec.tls.disableNonTLSListeners: true` to close plaintext ports). To satisfy security and vulnerability scan baselines, you can also restrict TLS protocol versions to TLS 1.2 and TLS 1.3 via `spec.rabbitmq.additionalConfig` (if your existing instance already defines `additionalConfig`, append these lines rather than overwriting existing keys):
+
+    ```yaml
+    apiVersion: rabbitmq.com/v1beta1
+    kind: RabbitmqCluster
+    metadata:
+      name: <instance-name>
+      namespace: <namespace>
+    spec:
+      tls:
+        secretName: rabbitmq-server-tls
+        disableNonTLSListeners: true
+      rabbitmq:
+        additionalConfig: |
+          ssl_options.versions.1 = tlsv1.3
+          ssl_options.versions.2 = tlsv1.2
+          management.ssl.versions.1 = tlsv1.3
+          management.ssl.versions.2 = tlsv1.2
+          prometheus.ssl.versions.1 = tlsv1.3
+          prometheus.ssl.versions.2 = tlsv1.2
+    ```
+
+    To enable TLS on an **existing** `RabbitmqCluster` without rewriting the full manifest, patch the resource (start with `disableNonTLSListeners: false` during client migration, then patch to `true` once all clients use TLS):
+
+    ```bash
+    kubectl -n <namespace> patch rabbitmqcluster <instance-name> --type=merge -p '{
+      "spec": {
+        "tls": {
+          "secretName": "rabbitmq-server-tls",
+          "disableNonTLSListeners": false
+        }
+      }
+    }'
+    ```
+  </Tab>
+
+  <Tab label="Mutual TLS (mTLS)">
+    Include `spec.tls.caSecretName` so the broker trusts the CA that signs client certificates. If `rabbitmq-server-tls` already contains `ca.crt` (for example, a Secret issued by `cert-manager`), you can set `caSecretName: rabbitmq-server-tls` instead of creating a second Secret.
+
+    To strictly reject clients that do not present a valid client certificate, add `ssl_options.fail_if_no_peer_cert = true` under `spec.rabbitmq.additionalConfig` (if your instance already has custom `additionalConfig`, append these keys instead of replacing the block):
+
+    ```yaml
+    apiVersion: rabbitmq.com/v1beta1
+    kind: RabbitmqCluster
+    metadata:
+      name: <instance-name>
+      namespace: <namespace>
+    spec:
+      tls:
+        secretName: rabbitmq-server-tls
+        caSecretName: rabbitmq-ca
+        disableNonTLSListeners: true
+      rabbitmq:
+        additionalConfig: |
+          ssl_options.fail_if_no_peer_cert = true
+          ssl_options.versions.1 = tlsv1.3
+          ssl_options.versions.2 = tlsv1.2
+          management.ssl.versions.1 = tlsv1.3
+          management.ssl.versions.2 = tlsv1.2
+          prometheus.ssl.versions.1 = tlsv1.3
+          prometheus.ssl.versions.2 = tlsv1.2
+    ```
+  </Tab>
+</Tabs>
 
 ### 3. Wait for the rollout
 
-Wait until the instance returns to the active phase and all RabbitMQ Pods are ready:
+Applying `spec.tls` updates the generated `<instance-name>-server-conf` ConfigMap and mounts `/etc/rabbitmq-tls/` on the broker Pods, triggering a rolling restart. Wait until the instance returns to `AllReplicasReady=True` and `ReconcileSuccess=True`, and all RabbitMQ Pods are ready:
 
 ```bash
 kubectl -n <namespace> get rabbitmqcluster <instance-name>
@@ -71,39 +230,64 @@ kubectl -n <namespace> get pods \
   -l app.kubernetes.io/name=<instance-name>
 ```
 
-### 4. Verify TLS listeners
+If the cluster does not roll out, check Events on the `RabbitmqCluster` for `TLSError` messages:
 
-Check the listener list from a RabbitMQ Pod:
+```bash
+kubectl -n <namespace> describe rabbitmqcluster <instance-name>
+```
+
+### 4. Verify TLS listeners and closed plaintext ports
+
+Check the active listeners inside a RabbitMQ Pod:
 
 ```bash
 kubectl -n <namespace> exec <instance-name>-server-0 -- \
   rabbitmq-diagnostics listeners
 ```
 
-For a TLS-only configuration, the output should include TLS listeners and should no longer show plain AMQP or plain HTTP listeners for the disabled protocols.
+Expected result when `disableNonTLSListeners: true`:
 
-Also verify the Kubernetes Service ports that are exposed to clients:
+- TLS listeners are present for `amqp/ssl` (`5671`), `https` (`15671`), and `https/prometheus` (`15691`).
+- Plaintext `amqp` (`5672`), `http` (`15672`), and `http/prometheus` (`15692`) listeners are **not** listed.
+
+Also verify the Kubernetes Service exposes the expected TLS ports (`5671`, `15671`, `15691`):
 
 ```bash
 kubectl -n <namespace> get svc <instance-name>
 ```
 
-### 5. Connect with TLS
+### 5. Verify TLS handshake and client connections
 
-Use `amqps://` for AMQP clients:
+Test the TLS handshake, negotiated protocol version, and certificate SANs with `openssl s_client` (use `-verify_ip <rabbitmq-ip>` instead of `-verify_hostname` if connecting by IP address):
 
-```text
-amqps://<username>:<password>@<rabbitmq-host>:5671/%2f
+```bash
+# Verify AMQPS listener (5671)
+openssl s_client -connect <rabbitmq-host>:5671 \
+  -CAfile path/to/ca.crt \
+  -servername <rabbitmq-host> \
+  -verify_hostname <rabbitmq-host> </dev/null
+
+# Verify Management HTTPS listener (15671)
+openssl s_client -connect <rabbitmq-host>:15671 \
+  -CAfile path/to/ca.crt \
+  -servername <rabbitmq-host> \
+  -verify_hostname <rabbitmq-host> </dev/null
 ```
 
-`%2f` is the URL-encoded form of the default `/` virtual host. Replace it with the URL-encoded virtual host that your application uses.
+Confirm the output shows `Verify return code: 0 (ok)`, a matching `Verified peername`, and `Protocol : TLSv1.3` (or `TLSv1.2`).
 
-Use TLS options when running `rabbitmqadmin` against the management API:
+Test the Management HTTPS API with `curl` or `rabbitmqadmin`:
+
+```bash
+curl --cacert path/to/ca.crt \
+  -u <username>:<password> \
+  https://<rabbitmq-host>:15671/api/overview
+```
 
 ```bash
 rabbitmqadmin \
   --host <rabbitmq-host> \
-  --port <tls-management-port> \
+  --port 15671 \
   --ssl \
   --ssl-ca-cert-file path/to/ca.crt \
   --username <username> \
@@ -111,7 +295,26 @@ rabbitmqadmin \
   list queues name messages consumers
 ```
 
-If the client certificate, key, or CA path is wrong, `rabbitmqadmin` fails before it can authenticate to RabbitMQ.
+For AMQP clients, connect using the `amqps://` scheme on port `5671`:
+
+```text
+amqps://<username>:<password>@<rabbitmq-host>:5671/%2f
+```
+
+`%2f` is the URL-encoded form of the default `/` virtual host. Replace it with the URL-encoded virtual host that your application uses. When `disableNonTLSListeners: true`, confirm that plaintext connections to ports `5672` and `15672` are refused.
+
+## Certificate Rotation
+
+When updating the TLS certificate in `rabbitmq-server-tls` (manually or via `cert-manager` renewal), Kubernetes updates the projected volume mounted at `/etc/rabbitmq-tls/`. Because Erlang caches PEM files in memory, either clear the SSL PEM cache on each node or perform a rolling restart so RabbitMQ serves the renewed certificate:
+
+```bash
+# Option A: Clear Erlang SSL PEM cache without restarting Pods (run on each server Pod)
+kubectl -n <namespace> exec <instance-name>-server-0 -- \
+  rabbitmqctl eval 'ssl:clear_pem_cache().'
+
+# Option B: Perform a rolling restart of the StatefulSet
+kubectl -n <namespace> rollout restart statefulset/<instance-name>-server
+```
 
 ## Verification
 
@@ -119,19 +322,25 @@ Use the following checks after enabling TLS:
 
 | Check | Command | Expected Result |
 | --- | --- | --- |
-| `RabbitmqCluster` accepts the TLS spec | `kubectl -n <namespace> get rabbitmqcluster <instance-name> -o yaml` | The `spec.tls.secretName` value references the TLS secret. |
-| Pods are rolled out | `kubectl -n <namespace> get pods -l app.kubernetes.io/name=<instance-name>` | All RabbitMQ Pods are `Ready`. |
-| TLS listeners are active | `kubectl -n <namespace> exec <instance-name>-server-0 -- rabbitmq-diagnostics listeners` | TLS listeners are present for the protocols you enabled. |
-| Clients can connect | Client-specific health check or `rabbitmqadmin --ssl ... list queues` | The client connects without certificate or hostname verification errors. |
+| `RabbitmqCluster` accepts the TLS spec | `kubectl -n <namespace> get rabbitmqcluster <instance-name> -o yaml` | `spec.tls.secretName` references `rabbitmq-server-tls` and `ReconcileSuccess` is `True`. |
+| Pods are rolled out | `kubectl -n <namespace> get pods -l app.kubernetes.io/name=<instance-name>` | All RabbitMQ Pods are `Ready` (readiness probe passes on `amqps` when non-TLS listeners are disabled). |
+| TLS listeners are active and plaintext listeners are closed | `kubectl -n <namespace> exec <instance-name>-server-0 -- rabbitmq-diagnostics listeners` | `5671`, `15671`, and `15691` are active; `5672`, `15672`, and `15692` are absent when `disableNonTLSListeners: true`. |
+| TLS handshake, SAN, and protocol version pass | `openssl s_client -connect <rabbitmq-host>:5671 -CAfile path/to/ca.crt -servername <rabbitmq-host> -verify_hostname <rabbitmq-host> </dev/null` | `Verify return code: 0 (ok)` and `Verified peername` match with `TLSv1.2` or `TLSv1.3`. |
+| Clients can connect over TLS | `curl --cacert path/to/ca.crt -u <username>:<password> https://<rabbitmq-host>:15671/api/overview` or `rabbitmqadmin --port 15671 --ssl ... list queues` | Returns cluster overview or queue list without certificate or hostname errors. |
 
 ## Troubleshooting
 
 | Symptom | Likely Cause | Recommendation |
 | --- | --- | --- |
-| Clients report hostname verification failures | The certificate does not include the service DNS name or external address used by the client. | Reissue the certificate with all required DNS names and IP addresses in the Subject Alternative Name. |
-| Clients report unknown CA errors | The client does not trust the CA that signed the server certificate. | Distribute the CA certificate to clients and configure the client trust store. |
-| Management commands fail after disabling non-TLS listeners | Operational tools still use the plain HTTP management endpoint. | Update tools to use `--ssl`, the TLS management port, and the CA certificate. |
-| Applications cannot connect after switching to `amqps://` | Port, URI encoding, vhost, or credential values do not match the TLS listener. | Verify the listener list, Service ports, virtual host, user permissions, and URL encoding. |
+| `TLSError: Failed to get TLS secret` and Pods are not created (v4.3.0–v4.3.1) | The Secret named in `spec.tls.secretName` does not exist in the same namespace. | Pre-create `rabbitmq-server-tls` in the same namespace with `tls.crt` and `tls.key` keys, then wait for reconciliation. |
+| `TLSError: Failed to request TLS certificate` or `waiting for cert-manager to issue certificate` (v4.3.3+) | `spec.tls.secretName` does not exist, and `cert-manager` or `ClusterIssuer/cpaas-ca` is missing or not ready. | Pre-create `rabbitmq-server-tls` manually (Step 1), or verify `cert-manager` and `ClusterIssuer/cpaas-ca` status. |
+| `TLSError: does not have the fields tls.crt and tls.key` or `does not have the field ca.crt` | Secret keys do not match expected names (`tls.crt`, `tls.key`, and `ca.crt` for `caSecretName`). | Recreate the Secret using `kubectl create secret tls` (for server cert/key) and `--from-file=ca.crt=...` (for CA). |
+| `TLSError: TLS must be enabled if disableNonTLSListeners is set to true` | `spec.tls.disableNonTLSListeners: true` was set without `spec.tls.secretName`. | Set `spec.tls.secretName` alongside `disableNonTLSListeners: true`. |
+| Clients report hostname verification failures | The certificate does not include the Service DNS name or external address used by the client. | Reissue the certificate with all required DNS names and IP addresses in the Subject Alternative Name (SAN). |
+| Clients report unknown CA errors | The client does not trust the CA that signed the server certificate. | Distribute `ca.crt` to clients and configure the client trust store. |
+| Clients fail TLS handshake with certificate required error when using username/password only | `spec.tls.caSecretName` was set unintentionally (enabling `ssl_options.verify = verify_peer`), or `ssl_options.fail_if_no_peer_cert = true` is set in `spec.rabbitmq.additionalConfig`. | Remove `spec.tls.caSecretName` (and `fail_if_no_peer_cert`) if only server-side TLS is intended, or configure client certificates for mTLS. |
+| Management commands or `rabbitmq-exporter` fail after disabling non-TLS listeners | Tools or `rabbitmq-exporter` still connect to plain HTTP port `15672`. | Update CLI/tools to use `--ssl` on port `15671` with `ca.crt`; for metrics, scrape RabbitMQ's built-in Prometheus HTTPS port `15691` instead of `rabbitmq-exporter`. |
+| Applications cannot connect after switching to `amqps://` | Port (`5671`), URI encoding, vhost, or credentials do not match the TLS listener. | Verify `rabbitmq-diagnostics listeners`, Service ports, virtual host encoding (`%2f`), and user permissions. |
 
 ## Related Information
 
